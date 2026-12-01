@@ -1,0 +1,35 @@
+---
+import Base from "../../layouts/Base.astro";
+import { tools } from "../../data/tools";
+---
+
+<Base title="tools" description="small tools for ctf, built by pwnspirit.">
+    <header class="intro">
+        <h1>tools</h1>
+        <p>
+            little tools i make for ctf. everything runs in your browser,
+            nothing gets uploaded.
+        </p>
+    </header>
+
+    <section class="section" style="margin-top:34px">
+        <ul class="rows">
+            {tools.map((t) => (
+                <li>
+                    {t.status === "soon" ? (
+                        <div class="row">
+                            <span class="r-title">{t.name}</span>
+                            <span class="r-desc">{t.desc}</span>
+                            <span class="r-meta">soon</span>
+                        </div>
+                    ) : (
+                        <a class="row" href={t.href}>
+                            <span class="r-title">{t.name}</span>
+                            <span class="r-desc">{t.desc}</span>
+                        </a>
+                    )}
+                </li>
+            ))}
+        </ul>
+    </section>
+</Base>

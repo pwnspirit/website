@@ -1,0 +1,365 @@
+---
+import Base from "../../layouts/Base.astro";
+---
+
+<Base title="inspectfile" description="drop any file: hex, strings, hashes, entropy, structure and decoders. runs in your browser, nothing is uploaded.">
+    <header class="intro">
+        <h1>inspectfile</h1>
+        <p>
+            drop any file. hex, strings, hashes, entropy, structure, decoders.
+            it all runs in your browser, nothing gets uploaded.
+        </p>
+    </header>
+
+    <div id="drop" class="if-drop" tabindex="0">
+        <p><strong>drop a file here</strong>, click to pick one, or paste a file / text</p>
+        <input id="picker" type="file" hidden />
+    </div>
+
+    <div id="app" hidden>
+        <div class="if-bar">
+            <span id="fname" class="mono"></span>
+            <span class="spacer"></span>
+            <button id="b-share" title="copy a link containing the content (max 32 KB)">share</button>
+            <button id="b-dl">download</button>
+            <button id="b-close">close</button>
+        </div>
+        <div id="tabs" class="if-tabs" role="tablist"></div>
+        <div id="panel" class="if-panel"></div>
+    </div>
+</Base>
+
+<style is:global>
+    .if-drop{border:1px dashed var(--b-high);border-radius:8px;padding:46px 20px;text-align:center;
+        color:var(--f-low);cursor:pointer;margin-top:30px;transition:border-color .15s,background .15s}
+    .if-drop:hover,.if-drop.over,.if-drop:focus{border-color:var(--accent);background:var(--b-med);outline:none}
+    #app{margin-top:30px}
+    .if-bar{display:flex;gap:8px;align-items:center;margin-bottom:12px;font-size:14px}
+    .if-bar .spacer{flex:1}
+    #app button,#app select,#app input[type=text],#app input[type=number]{font:inherit;font-size:13px;font-family:var(--font-mono);
+        background:var(--b-med);color:var(--f-high);border:1px solid var(--b-high);border-radius:5px;padding:3px 10px}
+    #app button{cursor:pointer}
+    #app button:hover{border-color:var(--accent);color:var(--accent)}
+    .if-tabs{display:flex;flex-wrap:wrap;gap:2px;border-bottom:1px solid var(--b-high);margin-bottom:14px}
+    .if-tabs button{border:none!important;border-radius:0!important;background:none!important;color:var(--f-low)!important;padding:6px 12px!important;
+        border-bottom:2px solid transparent!important}
+    .if-tabs button[aria-selected=true]{color:var(--accent)!important;border-bottom-color:var(--accent)!important}
+    .if-panel{font-size:14px}
+    .if-tools{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px}
+    .if-tools .grow{flex:1;min-width:140px}
+    .if-kv{display:grid;grid-template-columns:max-content 1fr;gap:4px 18px;font-family:var(--font-mono);font-size:13px}
+    .if-kv dt{color:var(--f-low)} .if-kv dd{word-break:break-all;user-select:all}
+    .if-hex{height:420px;overflow:auto;border:1px solid var(--b-high);border-radius:6px;background:var(--b-med);position:relative;
+        font-family:var(--font-mono);font-size:13px}
+    .if-hex .rows{position:absolute;left:0;top:0;white-space:pre;padding:0 10px}
+    .if-hex .r{height:20px;line-height:20px}
+    .if-hex .o{color:var(--f-low)} .if-hex mark{background:color-mix(in srgb,var(--accent) 40%,transparent);color:inherit}
+    pre.if-pre,textarea.if-text{width:100%;font-family:var(--font-mono);font-size:13px;line-height:1.5;background:var(--b-med);
+        color:var(--f-high);border:1px solid var(--b-high);border-radius:6px;padding:10px;overflow:auto;max-height:520px;white-space:pre-wrap;word-break:break-all}
+    textarea.if-text{min-height:320px;resize:vertical;white-space:pre}
+    table.if-table{border-collapse:collapse;font-family:var(--font-mono);font-size:12.5px;width:100%}
+    table.if-table th,table.if-table td{border:1px solid var(--b-high);padding:3px 8px;text-align:left;vertical-align:top}
+    table.if-table th{background:var(--b-med);position:sticky;top:0;cursor:pointer}
+    .if-scroll{max-height:480px;overflow:auto;border-radius:6px}
+    .if-ok{color:#40a02b} .if-bad{color:#d20f39} .if-dim{color:var(--f-low)}
+    .if-prev{max-width:100%;border:1px solid var(--b-high);border-radius:6px;background:repeating-conic-gradient(var(--b-med) 0 25%,var(--b-low) 0 50%) 0 0/16px 16px}
+    .if-note{color:var(--f-low);font-size:13px;margin:8px 0}
+</style>
+
+<script>
+    import { detect, textFlavor, type FileKind } from "../../lib/inspectfile/detect";
+    import { md5, sha, entropy } from "../../lib/inspectfile/hash";
+    import { extractStrings } from "../../lib/inspectfile/strings";
+    import * as F from "../../lib/inspectfile/formats";
+
+    const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
+    const drop = $("drop"), picker = $<HTMLInputElement>("picker"), app = $("app"), tabsEl = $("tabs"), panel = $("panel");
+    const dec = new TextDecoder("utf-8");
+    const MAX_SHARE = 32 * 1024;
+
+    let data: Uint8Array = new Uint8Array(0), name = "", kind: FileKind, flavor = "text", active = "info", urls: string[] = [];
+
+    const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+    const size = (n: number) => (n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(2)} MB`);
+    const h = (n: number, w = 8) => n.toString(16).padStart(w, "0");
+    const el = (html: string) => { const t = document.createElement("template"); t.innerHTML = html.trim(); return t.content.firstElementChild as HTMLElement; };
+
+    function download(b: Uint8Array | string, fn: string) {
+        const a = document.createElement("a");
+        a.href = URL.createObjectURL(new Blob([b as BlobPart])); a.download = fn; a.click();
+        setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    }
+
+    // ---------- loading ----------
+    async function load(file: File) { open(new Uint8Array(await file.arrayBuffer()), file.name); }
+    function open(b: Uint8Array, n: string) {
+        data = b; name = n; kind = detect(b);
+        flavor = kind.kind === "text" ? textFlavor(n, dec.decode(b.subarray(0, 4 << 20))) : kind.name === "ZIP" ? "zip" : "";
+        if (flavor === "svg") kind = { ...kind, kind: "image", mime: "image/svg+xml" };
+        drop.hidden = true; app.hidden = false;
+        $("fname").textContent = `${n} · ${size(b.length)}`;
+        buildTabs();
+    }
+    function close() { data = new Uint8Array(0); app.hidden = true; drop.hidden = false; location.hash = ""; cleanup(); }
+    function cleanup() { urls.forEach(URL.revokeObjectURL); urls = []; }
+
+    drop.addEventListener("click", () => picker.click());
+    drop.addEventListener("keydown", (e) => (e.key === "Enter" || e.key === " ") && picker.click());
+    picker.addEventListener("change", () => picker.files?.[0] && load(picker.files[0]));
+    for (const ev of ["dragover", "dragenter"]) document.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); });
+    for (const ev of ["dragleave", "drop"]) document.addEventListener(ev, () => drop.classList.remove("over"));
+    document.addEventListener("drop", (e) => { e.preventDefault(); const f = e.dataTransfer?.files[0]; if (f) load(f); });
+    document.addEventListener("paste", (e) => {
+        if ((e.target as HTMLElement)?.closest("textarea,input")) return;
+        const f = e.clipboardData?.files[0];
+        if (f) return void load(f);
+        const t = e.clipboardData?.getData("text");
+        if (t) open(new TextEncoder().encode(t), "pasted.txt");
+    });
+    $("b-close").onclick = close;
+    $("b-dl").onclick = () => download(data, name);
+    $("b-share").onclick = async () => {
+        if (data.length > MAX_SHARE) return alert("too big to share as a link (max 32 KB)");
+        const p = F.toB64(data).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+        const url = `${location.origin}${location.pathname}#name=${encodeURIComponent(name)}&payload=${p}`;
+        history.replaceState(null, "", url);
+        try { await navigator.clipboard.writeText(url); $("b-share").textContent = "copied!"; setTimeout(() => ($("b-share").textContent = "share"), 1500); } catch {}
+    };
+    function fromHash() {
+        const m = location.hash.match(/payload=([^&]+)/); if (!m) return;
+        const n = location.hash.match(/name=([^&]*)/);
+        try { open(F.fromB64(m[1]), n ? decodeURIComponent(n[1]) : "shared.bin"); } catch {}
+    }
+
+    // ---------- tabs ----------
+    type Tab = { id: string; label: string; render: () => void | Promise<void> };
+    function tabsFor(): Tab[] {
+        const t: Tab[] = [{ id: "info", label: "info", render: renderInfo }, { id: "hex", label: "hex", render: renderHex }, { id: "strings", label: "strings", render: renderStrings }];
+        if (kind.kind === "text") t.push({ id: "text", label: "text / edit", render: renderText });
+        if (["image", "audio", "video", "pdf"].includes(kind.kind)) t.push({ id: "preview", label: "preview", render: renderPreview });
+        if (kind.name === "PNG") t.push({ id: "png", label: "png chunks", render: renderPng });
+        if (flavor === "zip") t.push({ id: "zip", label: "zip entries", render: renderZip });
+        if (["json", "xml", "html", "svg"].includes(flavor)) t.push({ id: "fmt", label: "format", render: renderFormat });
+        if (flavor === "csv") t.push({ id: "csv", label: "table", render: renderCsv });
+        t.push({ id: "decode", label: "decode", render: renderDecode });
+        return t;
+    }
+    let tabs: Tab[] = [];
+    function buildTabs() {
+        tabs = tabsFor();
+        active = tabs[0].id;
+        tabsEl.innerHTML = "";
+        for (const t of tabs) {
+            const b = el(`<button role="tab" aria-selected="${t.id === active}">${t.label}</button>`);
+            b.onclick = () => select(t.id);
+            tabsEl.append(b);
+        }
+        select(active);
+    }
+    function select(id: string) {
+        active = id; cleanup();
+        [...tabsEl.children].forEach((b, i) => b.setAttribute("aria-selected", String(tabs[i].id === id)));
+        panel.innerHTML = "";
+        tabs.find((t) => t.id === id)!.render();
+    }
+
+    // ---------- info ----------
+    async function renderInfo() {
+        const rows: [string, string][] = [
+            ["name", esc(name)], ["size", `${size(data.length)} (${data.length} bytes)`],
+            ["type", `${esc(kind.name)} <span class="if-dim">${kind.mime}</span>`],
+        ];
+        if (data.length < 256 << 20) {
+            rows.push(["md5", md5(data)]);
+            for (const a of ["SHA-1", "SHA-256", "SHA-512"] as const) rows.push([a.toLowerCase().replace("-", ""), await sha(a, data)]);
+        } else rows.push(["hashes", "skipped (file too large)"]);
+        rows.push(["entropy", `${entropy(data).toFixed(3)} / 8 bits per byte`]);
+        const trail = trailingData();
+        if (trail) rows.push(["note", trail]);
+        panel.innerHTML = `<dl class="if-kv">${rows.map(([k, v]) => `<dt>${k}</dt><dd>${v}</dd>`).join("")}</dl>
+            <h3 style="margin:22px 0 8px;font-weight:500">entropy map</h3>
+            <canvas id="ent" height="70" style="width:100%;border:1px solid var(--b-high);border-radius:6px;background:var(--b-med)"></canvas>
+            <p class="if-note">high (bright) = compressed or encrypted, low = text or padding. hover to see the offset.</p>
+            <div id="entinfo" class="mono if-dim" style="font-size:12px;min-height:18px"></div>`;
+        drawEntropy();
+    }
+    function trailingData(): string {
+        if (kind.name === "PNG") { const { trailing } = F.pngChunks(data); if (trailing > 0) return `<span class="if-bad">${trailing} bytes after IEND</span>`; }
+        if (kind.name === "JPEG") { for (let i = data.length - 2; i > 1; i--) if (data[i] === 0xff && data[i + 1] === 0xd9) { return data.length - i - 2 > 0 ? `<span class="if-bad">${data.length - i - 2} bytes after EOI (FFD9)</span>` : ""; } }
+        return "";
+    }
+    function drawEntropy() {
+        const c = $<HTMLCanvasElement>("ent"), W = (c.width = c.clientWidth * devicePixelRatio), H = c.height;
+        const g = c.getContext("2d")!, n = Math.min(W, 400), bs = Math.max(1, Math.ceil(data.length / n)), vals: number[] = [];
+        for (let i = 0; i < data.length; i += bs) vals.push(entropy(data, i, Math.min(i + bs, data.length)));
+        const css = getComputedStyle(document.documentElement), col = css.getPropertyValue("--accent").trim() || "#8839ef";
+        g.fillStyle = col; const bw = W / vals.length;
+        vals.forEach((v, i) => { const bh = (v / 8) * (H - 4); g.fillRect(i * bw, H - bh, Math.max(1, bw - (bw > 3 ? 1 : 0)), bh); });
+        c.onmousemove = (e) => { const i = Math.min(vals.length - 1, Math.floor((e.offsetX / c.clientWidth) * vals.length)); $("entinfo").textContent = `offset 0x${h(i * bs)} · entropy ${vals[i].toFixed(2)}`; };
+    }
+
+    // ---------- hex ----------
+    function renderHex() {
+        const RH = 20, PER = 16, total = Math.ceil(data.length / PER);
+        panel.innerHTML = `<div class="if-tools">
+            <input id="hq" class="grow" type="text" placeholder="search: text, or hex like 66 6c 61 67" />
+            <button id="hn">find next</button>
+            <input id="hg" type="text" placeholder="goto 0x…" style="width:110px" />
+            <span id="hs" class="if-dim"></span></div>
+            <div id="hv" class="if-hex"><div id="hr" class="rows"></div></div>`;
+        const view = $("hv"), rowsEl = $("hr"); let hl: [number, number] | null = null;
+        const spacer = el(`<div style="height:${total * RH}px"></div>`); view.append(spacer);
+        function paint() {
+            const first = Math.max(0, Math.floor(view.scrollTop / RH) - 2), last = Math.min(total, first + Math.ceil(view.clientHeight / RH) + 5);
+            let out = "";
+            for (let r = first; r < last; r++) {
+                const o = r * PER; let hx = "", as = "";
+                for (let i = 0; i < PER; i++) {
+                    const p = o + i;
+                    if (p >= data.length) { hx += "   "; as += " "; continue; }
+                    const b = data[p], hb = h(b, 2), ch = b >= 32 && b < 127 ? esc(String.fromCharCode(b)) : "·";
+                    const inH = hl && p >= hl[0] && p < hl[1];
+                    hx += inH ? `<mark>${hb}</mark> ` : hb + " "; as += inH ? `<mark>${ch}</mark>` : ch;
+                    if (i === 7) hx += " ";
+                }
+                out += `<div class="r"><span class="o">${h(o)}</span>  ${hx} ${as}</div>`;
+            }
+            rowsEl.style.top = first * RH + "px"; rowsEl.innerHTML = out;
+        }
+        view.addEventListener("scroll", paint); paint();
+        const goto = (off: number) => { view.scrollTop = Math.max(0, Math.floor(off / PER) * RH - view.clientHeight / 2); paint(); };
+        let cursor = 0;
+        function find() {
+            const q = ($<HTMLInputElement>("hq")).value; if (!q) return;
+            let pat: Uint8Array;
+            try { pat = /^(0x)?([0-9a-f]{2}[\s,:]*)+$/i.test(q.trim()) && /\s|^0x/i.test(q.trim()) ? F.fromHex(q) : new TextEncoder().encode(q); } catch { pat = new TextEncoder().encode(q); }
+            for (let k = 0; k < 2; k++) {
+                for (let i = cursor; i <= data.length - pat.length; i++) {
+                    let j = 0; while (j < pat.length && data[i + j] === pat[j]) j++;
+                    if (j === pat.length) { hl = [i, i + pat.length]; cursor = i + 1; $("hs").textContent = `match at 0x${h(i)}`; goto(i); return; }
+                }
+                cursor = 0;
+            }
+            hl = null; $("hs").textContent = "no match"; paint();
+        }
+        $("hn").onclick = find;
+        $("hq").addEventListener("keydown", (e) => { if (e.key === "Enter") { if ((e.target as HTMLInputElement).value !== lastQ) cursor = 0; lastQ = (e.target as HTMLInputElement).value; find(); } });
+        let lastQ = "";
+        $("hg").addEventListener("keydown", (e) => { if (e.key === "Enter") { const v = parseInt(($("hg") as HTMLInputElement).value); if (!isNaN(v)) { hl = [v, v + 1]; goto(v); } } });
+    }
+
+    // ---------- strings ----------
+    function renderStrings() {
+        panel.innerHTML = `<div class="if-tools">
+            <label class="if-dim">min length <input id="sm" type="number" value="6" min="2" max="100" style="width:64px" /></label>
+            <input id="sf" class="grow" type="text" placeholder="filter (regex), e.g. flag\\{.*\\}" />
+            <span id="sc" class="if-dim"></span></div><pre id="so" class="if-pre"></pre>`;
+        let all = extractStrings(data, 6);
+        const show = () => {
+            let re: RegExp | null = null; const q = ($("sf") as HTMLInputElement).value;
+            try { re = q ? new RegExp(q, "i") : null; } catch {}
+            const list = re ? all.filter((s) => re!.test(s.s)) : all;
+            $("sc").textContent = `${list.length} strings`;
+            $("so").innerHTML = list.slice(0, 5000).map((s) => `<span class="if-dim">${h(s.off)}${s.enc === "utf16" ? " w" : "  "}</span> ${esc(s.s)}`).join("\n") + (list.length > 5000 ? "\n… (first 5000 shown, use the filter)" : "");
+        };
+        $("sm").addEventListener("change", () => { all = extractStrings(data, +($("sm") as HTMLInputElement).value || 6); show(); });
+        $("sf").addEventListener("input", show); show();
+    }
+
+    // ---------- text / edit ----------
+    function renderText() {
+        const big = data.length > 5 << 20;
+        panel.innerHTML = `<div class="if-tools"><button id="ts">save changes</button><span class="if-dim">${big ? "large file: only first 5 MB shown, read-only" : "edit freely, then save to update the other tabs"}</span></div>
+            <textarea id="tx" class="if-text" spellcheck="false" ${big ? "readonly" : ""}></textarea>`;
+        const tx = $<HTMLTextAreaElement>("tx"); tx.value = dec.decode(data.subarray(0, 5 << 20));
+        $("ts").onclick = () => { if (big) return; const b = new TextEncoder().encode(tx.value); data = b; $("fname").textContent = `${name} · ${size(b.length)} (edited)`; kind = detect(b); flavor = textFlavor(name, tx.value); tabs = tabsFor(); tabsEl.innerHTML = ""; tabs.forEach((t) => { const bt = el(`<button role="tab">${t.label}</button>`); bt.onclick = () => select(t.id); tabsEl.append(bt); }); select("text"); };
+    }
+
+    // ---------- preview ----------
+    function renderPreview() {
+        const u = URL.createObjectURL(new Blob([data as BlobPart], { type: kind.mime })); urls.push(u);
+        panel.innerHTML = kind.kind === "image" ? `<img class="if-prev" src="${u}" alt="preview" />`
+            : kind.kind === "audio" ? `<audio controls src="${u}" style="width:100%"></audio>`
+            : kind.kind === "video" ? `<video controls src="${u}" style="max-width:100%"></video>`
+            : `<iframe src="${u}" sandbox style="width:100%;height:560px;border:1px solid var(--b-high);border-radius:6px"></iframe>`;
+        if (flavor === "svg") panel.insertAdjacentHTML("beforeend", `<p class="if-note">svg shown as an image: scripts do not run.</p>`);
+    }
+
+    // ---------- png / zip ----------
+    function renderPng() {
+        const { chunks, trailing } = F.pngChunks(data);
+        panel.innerHTML = `<div class="if-scroll"><table class="if-table"><tr><th>offset</th><th>type</th><th>length</th><th>crc</th><th>notes</th></tr>${chunks.map((c) =>
+            `<tr><td>0x${h(c.off)}</td><td>${esc(c.type)}</td><td>${c.len}</td><td class="${c.crcOk ? "if-ok" : "if-bad"}">${c.crcOk ? "ok" : "BAD"}</td><td>${esc(c.note)}</td></tr>`).join("")}</table></div>
+            ${trailing > 0 ? `<p class="if-note if-bad">${trailing} bytes of data after IEND, check the hex tab at the end of the file.</p>` : ""}
+            <p class="if-note">a bad crc often means the image was tampered with, e.g. a changed width/height.</p>`;
+    }
+    function renderZip() {
+        const es = F.zipEntries(data);
+        panel.innerHTML = es.length ? `<div class="if-scroll"><table class="if-table"><tr><th>name</th><th>size</th><th>packed</th><th>method</th><th>header @</th></tr>${es.map((e) =>
+            `<tr><td>${esc(e.name)}</td><td>${e.size}</td><td>${e.csize}</td><td>${e.method === 0 ? "stored" : e.method === 8 ? "deflate" : e.method}</td><td>0x${h(e.off)}</td></tr>`).join("")}</table></div>`
+            : `<p class="if-note">no central directory found (file may be truncated or have junk at the end).</p>`;
+    }
+
+    // ---------- format / csv ----------
+    function renderFormat() {
+        const src = dec.decode(data); let out = "", err = "";
+        try {
+            out = flavor === "json" ? F.prettyJson(src) : F.prettyMarkup(src);
+        } catch (e) { err = String(e); }
+        panel.innerHTML = `<div class="if-tools">${flavor === "json" ? `<button id="fm">minify</button>` : ""}<button id="fc">copy</button><button id="fd">download</button></div>
+            ${err ? `<p class="if-bad">${esc(err)}</p>` : ""}<pre id="fo" class="if-pre">${esc(out)}</pre>`;
+        const fo = $("fo");
+        $("fm")?.addEventListener("click", () => { try { fo.textContent = F.minJson(src); } catch {} });
+        $("fc").onclick = () => navigator.clipboard.writeText(fo.textContent ?? "");
+        $("fd").onclick = () => download(fo.textContent ?? "", name);
+    }
+    function renderCsv() {
+        const { rows, delim } = F.parseCsv(dec.decode(data));
+        if (!rows.length) return void (panel.textContent = "empty");
+        const head = rows[0], body = rows.slice(1);
+        panel.innerHTML = `<div class="if-tools"><input id="cf" class="grow" type="text" placeholder="filter rows" /><span id="cc" class="if-dim"></span></div>
+            <div class="if-scroll"><table class="if-table"><thead><tr>${head.map((c, i) => `<th data-i="${i}">${esc(c)}</th>`).join("")}</tr></thead><tbody id="cb"></tbody></table></div>
+            <p class="if-note">delimiter: ${delim === "\t" ? "tab" : esc(delim)} · click a header to sort</p>`;
+        let view = body, dir = 1;
+        const draw = () => { $("cc").textContent = `${view.length} rows`; $("cb").innerHTML = view.slice(0, 2000).map((r) => `<tr>${r.map((c) => `<td>${esc(c)}</td>`).join("")}</tr>`).join(""); };
+        $("cf").addEventListener("input", (e) => { const q = (e.target as HTMLInputElement).value.toLowerCase(); view = q ? body.filter((r) => r.some((c) => c.toLowerCase().includes(q))) : body; draw(); });
+        panel.querySelectorAll("th").forEach((th) => th.addEventListener("click", () => {
+            const i = +th.dataset.i!; dir = -dir;
+            view = [...view].sort((a, b) => { const x = a[i] ?? "", y = b[i] ?? "", nx = +x, ny = +y; return (!isNaN(nx) && !isNaN(ny) && x !== "" && y !== "" ? nx - ny : x.localeCompare(y)) * dir; }); draw();
+        }));
+        draw();
+    }
+
+    // ---------- decode ----------
+    function renderDecode() {
+        const sample = kind.kind === "text" ? dec.decode(data.subarray(0, 65536)) : "";
+        panel.innerHTML = `<p class="if-note">paste something, pick an operation. ${kind.kind === "text" ? "prefilled with the file's text." : ""}</p>
+            <textarea id="di" class="if-text" style="min-height:120px" spellcheck="false"></textarea>
+            <div class="if-tools" style="margin-top:8px">
+                <select id="op"><option value="b64d">base64 decode</option><option value="b64e">base64 encode</option><option value="hexd">hex decode</option><option value="hexe">hex encode</option>
+                <option value="urld">url decode</option><option value="urle">url encode</option><option value="rot13">rot13</option><option value="rev">reverse</option><option value="bin">binary decode</option><option value="xor">xor single byte (brute force)</option></select>
+                <button id="go">run</button><button id="sv">save output as file</button></div>
+            <pre id="do" class="if-pre"></pre>`;
+        ($("di") as HTMLTextAreaElement).value = sample;
+        let out: Uint8Array = new Uint8Array(0);
+        const T = (s: string) => new TextEncoder().encode(s);
+        $("go").onclick = () => {
+            const s = ($("di") as HTMLTextAreaElement).value, op = ($("op") as HTMLSelectElement).value;
+            try {
+                if (op === "xor") {
+                    const b = T(s), res: string[] = [];
+                    for (let k = 1; k < 256; k++) { const x = b.map((v) => v ^ k), t = dec.decode(x); const pr = [...x].filter((c) => (c >= 32 && c < 127) || c === 10).length / x.length; if (pr > 0.9) res.push(`key 0x${h(k, 2)}: ${t.slice(0, 200)}`); }
+                    $("do").textContent = res.join("\n") || "no printable result"; return;
+                }
+                out = op === "b64d" ? F.fromB64(s) : op === "b64e" ? T(F.toB64(T(s))) : op === "hexd" ? F.fromHex(s) : op === "hexe" ? T(F.toHex(T(s)))
+                    : op === "urld" ? T(decodeURIComponent(s)) : op === "urle" ? T(encodeURIComponent(s)) : op === "rot13" ? T(F.rot13(s)) : op === "rev" ? T([...s].reverse().join(""))
+                    : Uint8Array.from((s.replace(/[^01]/g, "").match(/.{1,8}/g) ?? []), (x) => parseInt(x, 2));
+                const d = detect(out);
+                $("do").textContent = (d.kind === "text" ? dec.decode(out) : `[${out.length} bytes, looks like ${d.name}]\n` + F.toHex(out.subarray(0, 512)));
+            } catch (e) { $("do").textContent = "error: " + e; }
+        };
+        $("sv").onclick = () => out.length && download(out, "output.bin");
+    }
+
+    fromHash();
+</script>
